@@ -81,6 +81,7 @@ def _reference(
         pytest.param(1, 0, 0, True, True, "triton", id="triton-empty-add"),
         pytest.param(17, 5, 7, True, False, "triton", id="triton-write"),
         pytest.param(17, 5, 7, True, True, "triton", id="triton-write-add"),
+        pytest.param(17, 7, 7, True, True, "triton", id="triton-write-last"),
         pytest.param(3, 8, 0, False, False, "triton", id="triton-full"),
         pytest.param(3, 8, 0, False, True, "triton", id="triton-full-add"),
         pytest.param(1, 4, 0, False, True, "nvidia", id="nvidia-single-token"),
@@ -202,6 +203,64 @@ def test_attn_res_block_counts(num_blocks: int):
     )
 
     torch.testing.assert_close(actual, expected, atol=8e-2, rtol=3e-2)
+
+
+@pytest.mark.parametrize("backend", ["amd", "nvidia", "xpu"])
+@pytest.mark.parametrize(
+    ("num_blocks", "block_write_idx", "match"),
+    [
+        (3, -1, "num_blocks=3"),
+        (-1, -1, "num_blocks=-1"),
+        (2, 2, "block_write_idx=2"),
+        (2, -2, "block_write_idx=-2"),
+    ],
+)
+def test_attn_res_rejects_out_of_range_blocks(
+    backend: str, num_blocks: int, block_write_idx: int, match: str
+):
+    module = importlib.import_module(f"vllm.models.kimi_k3.{backend}.ops.attn_res")
+    prefix, weight = torch.ones(1, 128), torch.ones(128)
+    # A view, so that a missing check cannot corrupt memory outside the test.
+    blocks = torch.ones(1, 4, 128)[:, :2]
+
+    with pytest.raises(ValueError, match=match):
+        module.attn_res(
+            prefix,
+            None,
+            blocks,
+            weight,
+            weight,
+            None,
+            num_blocks,
+            block_write_idx,
+            EPS,
+            EPS,
+        )
+
+
+@pytest.mark.parametrize("backend", ["amd", "xpu"])
+@pytest.mark.parametrize(("num_blocks", "block_write_idx"), [(0, -1), (2, 1)])
+def test_attn_res_accepts_boundary_blocks(
+    backend: str, num_blocks: int, block_write_idx: int
+):
+    module = importlib.import_module(f"vllm.models.kimi_k3.{backend}.ops.attn_res")
+    prefix, weight = torch.ones(0, 128), torch.ones(128)
+    blocks = torch.ones(0, 2, 128)
+
+    output = module.attn_res(
+        prefix,
+        None,
+        blocks,
+        weight,
+        weight,
+        None,
+        num_blocks,
+        block_write_idx,
+        EPS,
+        EPS,
+    )
+
+    assert output.shape == prefix.shape
 
 
 def test_attn_res_without_output_norm():
