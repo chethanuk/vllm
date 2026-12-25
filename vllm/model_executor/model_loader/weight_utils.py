@@ -586,12 +586,24 @@ def get_safetensors_files_in_index(hf_folder: str, index_file: str) -> list[str]
 # safetensors files and a consolidated safetensors file.
 # Passing both of these to the weight loader functionality breaks.
 # So, we use the index_file to
-# look up which safetensors files should be used.
+# look up which safetensors files should be used. Without an index,
+# prefer_hf keeps model.safetensors and drops the consolidated files.
 def filter_duplicate_safetensors_files(
-    hf_weights_files: list[str], hf_folder: str, index_file: str
+    hf_weights_files: list[str],
+    hf_folder: str,
+    index_file: str,
+    prefer_hf: bool = False,
 ) -> list[str]:
     weight_files_in_index = get_safetensors_files_in_index(hf_folder, index_file)
     if weight_files_in_index is None:
+        if prefer_hf and any(
+            os.path.basename(f) == SAFE_WEIGHTS_NAME for f in hf_weights_files
+        ):
+            return [
+                f
+                for f in hf_weights_files
+                if not fnmatch.fnmatch(os.path.basename(f), "consolidated*.safetensors")
+            ]
         return hf_weights_files
     # Check if files referenced in model.safetensors.index.json actually exist.
     # Raise error if any file is missing.

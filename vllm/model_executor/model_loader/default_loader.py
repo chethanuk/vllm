@@ -284,10 +284,13 @@ class DefaultModelLoader(BaseModelLoader):
                     subfolder=subfolder,
                     revision=revision,
                 )
-            # only filter the weights from index without explicit allow patterns
+            # only filter duplicate weights without explicit allow patterns
             if allow_patterns_overrides is None:
                 hf_weights_files = filter_duplicate_safetensors_files(
-                    hf_weights_files, hf_folder, index_file
+                    hf_weights_files,
+                    hf_folder,
+                    index_file,
+                    prefer_hf=self.load_config.load_format != "auto",
                 )
         else:
             hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
