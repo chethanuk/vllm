@@ -2,14 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import re
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from tokenizers import Tokenizer, models
+from transformers import PreTrainedTokenizerFast
 
+from tests.parser.engine.streaming_helpers import (
+    collect_tool_arguments,
+    simulate_tool_streaming,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.gemma4 import (
+    STRING_DELIM,
     TOOL_CALL_END,
     TOOL_CALL_START,
     _parse_gemma4_args,
@@ -1023,3 +1031,123 @@ class TestBareAndMalformedOpeners:
 
         assert result.tools_called is True
         assert result.tool_calls[0].function.name == "set_status"
+
+
+_Q = STRING_DELIM
+
+_UNPAIRED_CLOSER_CASES = [
+    pytest.param(
+        f"todos:[{{content:{_Q}Day 1{_Q},status:pending{_Q}}},"
+        f"{{content:{_Q}Day 2{_Q},status:pending{_Q}}}]",
+        {
+            "todos": [
+                {"content": "Day 1", "status": "pending"},
+                {"content": "Day 2", "status": "pending"},
+            ]
+        },
+        id="objects_in_array",
+    ),
+    pytest.param(
+        f"todos:[{{status:pending {_Q}}},{{status:done{_Q} }}]",
+        {"todos": [{"status": "pending"}, {"status": "done"}]},
+        id="whitespace_around_closer",
+    ),
+    pytest.param(
+        f"status:done.{_Q},note:{_Q}a, b{_Q}",
+        {"status": "done.", "note": "a, b"},
+        id="top_level",
+    ),
+    pytest.param(
+        f"meta:{{status:pending{_Q}}},note:{_Q}x{_Q}",
+        {"meta": {"status": "pending"}, "note": "x"},
+        id="object",
+    ),
+    pytest.param(
+        f"tags:[a{_Q},b{_Q}],note:{_Q}x{_Q}",
+        {"tags": ["a", "b"], "note": "x"},
+        id="array",
+    ),
+    pytest.param(
+        f"grid:[[a{_Q}],[b{_Q}]],note:{_Q}x{_Q}",
+        {"grid": [["a"], ["b"]], "note": "x"},
+        id="array_in_array",
+    ),
+]
+
+_PAIRED_CASES = [
+    pytest.param(
+        f"todos:[{{content:{_Q}a }}] {{[ b{_Q},status:pending}},"
+        f"{{{_Q}content{_Q}: {_Q}{_Q},status:{_Q}done{_Q}}}]",
+        {
+            "todos": [
+                {"content": "a }] {[ b", "status": "pending"},
+                {"content": "", "status": "done"},
+            ]
+        },
+        id="paired_objects_in_array",
+    ),
+    pytest.param(
+        f"tags:[{_Q}]{_Q},b, {_Q},{_Q}],meta:{{status:{_Q}}}{_Q}}}",
+        {"tags": ["]", "b", ","], "meta": {"status": "}"}},
+        id="paired_array_and_object",
+    ),
+]
+
+
+class TestUnpairedClosingDelimiter:
+    """A bare value may be followed by a closing delimiter it never opened."""
+
+    @pytest.fixture
+    def request_with_tools(self):
+        string = {"type": "string"}
+        item = {"type": "object", "properties": {"content": string, "status": string}}
+        strings = {"type": "array", "items": string}
+        tool = _make_tool(
+            "write_todos",
+            {
+                "todos": {"type": "array", "items": item},
+                "meta": item,
+                "tags": strings,
+                "grid": {"type": "array", "items": strings},
+                "status": string,
+                "note": string,
+            },
+        )
+        return ChatCompletionRequest(model="m", messages=[], tools=[tool])
+
+    @pytest.fixture
+    def make_parser(self, request_with_tools):
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(models.BPE()),
+            additional_special_tokens=[
+                TOOL_CALL_START,
+                TOOL_CALL_END,
+                CHANNEL_START,
+                CHANNEL_END,
+                STRING_DELIM,
+            ],
+        )
+        return lambda: Gemma4EngineToolParser(tokenizer, request_with_tools.tools)
+
+    @pytest.mark.parametrize("args, expected", _UNPAIRED_CLOSER_CASES + _PAIRED_CASES)
+    @pytest.mark.parametrize(
+        "atomic",
+        [
+            pytest.param("", id="split_delimiter"),
+            pytest.param(re.escape(STRING_DELIM) + "|", id="whole_delimiter"),
+        ],
+    )
+    def test_arguments(self, make_parser, request_with_tools, atomic, args, expected):
+        output = f"{TOOL_CALL_START}call:write_todos{{{args}}}{TOOL_CALL_END}"
+        tags = f"{re.escape(TOOL_CALL_START)}|{re.escape(TOOL_CALL_END)}|{atomic}."
+
+        complete = make_parser().extract_tool_calls(output, request_with_tools)
+        streamed = collect_tool_arguments(
+            simulate_tool_streaming(
+                make_parser(), request_with_tools, re.findall(tags, output)
+            )
+        )
+
+        arguments = complete.tool_calls[0].function.arguments
+        assert json.loads(arguments) == expected
+        assert streamed == arguments

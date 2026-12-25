@@ -66,6 +66,47 @@ def _strip_partial_delim(value: str) -> str:
     return value
 
 
+def _strip_unpaired_closer(raw_val: str) -> str:
+    """Drop a closing `STRING_DELIM` from a bare value that has no opener."""
+    return raw_val.removesuffix(STRING_DELIM).rstrip()
+
+
+def _parse_gemma4_container(text: str, start: int) -> tuple[dict | list, int]:
+    """Parse the object or array that opens at *start*.
+
+    Returns the parsed container and the index just past its end.
+    """
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    parse = _parse_gemma4_args if opener == "{" else _parse_gemma4_array
+    depth = 0
+    after_bare_text = False
+    i = start
+    n = len(text)
+
+    while i < n:
+        if text.startswith(STRING_DELIM, i):
+            i += _DELIM_LEN
+            # After bare text the delimiter is an unpaired closer, not an opener.
+            if not after_bare_text:
+                end_pos = text.find(STRING_DELIM, i)
+                i = n if end_pos == -1 else end_pos + _DELIM_LEN
+            after_bare_text = False
+            continue
+        char = text[i]
+        i += 1
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return parse(text[start + 1 : i - 1]), i
+        if not char.isspace():
+            after_bare_text = char not in ",:{}[]"
+
+    return parse(text[start + 1 :], partial=True), n
+
+
 def _parse_gemma4_args(args_str: str, *, partial: bool = False) -> dict:
     return _parse_gemma4_fields(args_str, partial=partial)[0]
 
@@ -144,48 +185,8 @@ def _parse_gemma4_fields(
             result[key] = args_str[val_start:end_pos]
             i = end_pos + _DELIM_LEN
 
-        elif args_str[i] == "{":
-            depth = 1
-            obj_start = i + 1
-            i += 1
-            while i < n and depth > 0:
-                if args_str.startswith(STRING_DELIM, i):
-                    # Skip over string contents to avoid counting { inside strings
-                    i += _DELIM_LEN
-                    next_delim = args_str.find(STRING_DELIM, i)
-                    i = n if next_delim == -1 else next_delim + _DELIM_LEN
-                    continue
-                if args_str[i] == "{":
-                    depth += 1
-                elif args_str[i] == "}":
-                    depth -= 1
-                i += 1
-            if depth > 0:
-                # Incomplete nested object — use i (not i-1) to avoid
-                # dropping the last char, and recurse as partial.
-                result[key] = _parse_gemma4_args(args_str[obj_start:i], partial=True)
-            else:
-                result[key] = _parse_gemma4_args(args_str[obj_start : i - 1])
-
-        elif args_str[i] == "[":
-            depth = 1
-            arr_start = i + 1
-            i += 1
-            while i < n and depth > 0:
-                if args_str.startswith(STRING_DELIM, i):
-                    i += _DELIM_LEN
-                    next_delim = args_str.find(STRING_DELIM, i)
-                    i = n if next_delim == -1 else next_delim + _DELIM_LEN
-                    continue
-                if args_str[i] == "[":
-                    depth += 1
-                elif args_str[i] == "]":
-                    depth -= 1
-                i += 1
-            if depth > 0:
-                result[key] = _parse_gemma4_array(args_str[arr_start:i], partial=True)
-            else:
-                result[key] = _parse_gemma4_array(args_str[arr_start : i - 1])
+        elif args_str[i] in ("{", "["):
+            result[key], i = _parse_gemma4_container(args_str, i)
 
         else:
             val_start = i
@@ -207,7 +208,7 @@ def _parse_gemma4_fields(
                 # Digits may still arrive (e.g. "108." -> "108.2");
                 # withhold to avoid corrupting the streaming diff.
                 break
-            result[key] = raw_val
+            result[key] = _strip_unpaired_closer(raw_val)
 
     return result, open_key
 
@@ -232,45 +233,9 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
             items.append(arr_str[i:end_pos])
             i = end_pos + _DELIM_LEN
 
-        elif arr_str[i] == "{":
-            depth = 1
-            obj_start = i + 1
-            i += 1
-            while i < n and depth > 0:
-                if arr_str.startswith(STRING_DELIM, i):
-                    i += _DELIM_LEN
-                    nd = arr_str.find(STRING_DELIM, i)
-                    i = nd + _DELIM_LEN if nd != -1 else n
-                    continue
-                if arr_str[i] == "{":
-                    depth += 1
-                elif arr_str[i] == "}":
-                    depth -= 1
-                i += 1
-            if depth > 0:
-                items.append(_parse_gemma4_args(arr_str[obj_start:i], partial=True))
-            else:
-                items.append(_parse_gemma4_args(arr_str[obj_start : i - 1]))
-
-        elif arr_str[i] == "[":
-            depth = 1
-            sub_start = i + 1
-            i += 1
-            while i < n and depth > 0:
-                if arr_str.startswith(STRING_DELIM, i):
-                    i += _DELIM_LEN
-                    nd = arr_str.find(STRING_DELIM, i)
-                    i = nd + _DELIM_LEN if nd != -1 else n
-                    continue
-                if arr_str[i] == "[":
-                    depth += 1
-                elif arr_str[i] == "]":
-                    depth -= 1
-                i += 1
-            if depth > 0:
-                items.append(_parse_gemma4_array(arr_str[sub_start:i], partial=True))
-            else:
-                items.append(_parse_gemma4_array(arr_str[sub_start : i - 1]))
+        elif arr_str[i] in ("{", "["):
+            item, i = _parse_gemma4_container(arr_str, i)
+            items.append(item)
 
         else:
             val_start = i
@@ -288,7 +253,7 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
             raw_val = arr_str[val_start:i].strip()
             if partial and raw_val.endswith("."):
                 break
-            items.append(raw_val)
+            items.append(_strip_unpaired_closer(raw_val))
 
     return items
 
