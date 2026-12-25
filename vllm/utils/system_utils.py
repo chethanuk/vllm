@@ -283,8 +283,23 @@ def set_ulimit(target_soft_limit: int = 65535):
     current_soft, current_hard = resource.getrlimit(resource_type)
 
     if current_soft < target_soft_limit:
+        new_soft = target_soft_limit
+        if current_hard != resource.RLIM_INFINITY:
+            new_soft = min(target_soft_limit, current_hard)
         try:
-            resource.setrlimit(resource_type, (target_soft_limit, current_hard))
+            resource.setrlimit(resource_type, (new_soft, current_hard))
+            if new_soft < target_soft_limit:
+                logger.warning(
+                    "The open file limit is %s, capped by the hard limit and "
+                    "below the recommended %s. This can cause fd limit errors "
+                    "like `OSError: [Errno 24] Too many open files`. Consider "
+                    "raising the hard limit where the server is launched, e.g. "
+                    "with `docker run --ulimit nofile=%s:%s`",
+                    new_soft,
+                    target_soft_limit,
+                    target_soft_limit,
+                    target_soft_limit,
+                )
         except ValueError as e:
             logger.warning(
                 "Found ulimit of %s and failed to automatically increase "
