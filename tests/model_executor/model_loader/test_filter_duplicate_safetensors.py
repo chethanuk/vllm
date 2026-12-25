@@ -161,6 +161,72 @@ def test_loader_does_not_read_shards_the_model_skips(mtp_checkpoint, monkeypatch
     ]
 
 
+@pytest.mark.parametrize(
+    ("load_format", "files", "expected"),
+    [
+        ("hf", ["consolidated", "model"], ["model"]),
+        ("safetensors", ["consolidated", "model"], ["model"]),
+        (
+            "safetensors",
+            ["consolidated-00001-of-00002", "consolidated-00002-of-00002", "model"],
+            ["model"],
+        ),
+        ("safetensors", ["consolidated", "extra", "model"], ["extra", "model"]),
+        # Unchanged: the consolidated copy was asked for or is the only full one.
+        ("auto", ["consolidated", "model"], ["consolidated"]),
+        ("mistral", ["consolidated", "model"], ["consolidated"]),
+        ("safetensors", ["consolidated"], ["consolidated"]),
+        (
+            "safetensors",
+            ["adapter_model", "consolidated"],
+            ["adapter_model", "consolidated"],
+        ),
+    ],
+)
+def test_loads_one_copy_of_the_weights_without_an_index(
+    tmp_path, load_format, files, expected
+):
+    """A repo can hold model.safetensors and consolidated*.safetensors, the same
+    weights under different names, and no index that says which one to load."""
+    for name in files:
+        save_file({name: torch.zeros(1)}, tmp_path / f"{name}.safetensors")
+
+    loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+    source = DefaultModelLoader.Source(model_or_path=str(tmp_path), revision=None)
+
+    assert sorted(n for n, _ in loader._get_weights_iterator(source)) == expected
+
+
+@pytest.mark.parametrize(
+    ("load_format", "indexed", "expected"),
+    [
+        # auto keeps both copies if it cannot list the repo to pick a layout.
+        ("auto", None, ["consolidated", "model"]),
+        # An index decides, whatever the file names are.
+        ("auto", "consolidated", ["consolidated"]),
+        ("safetensors", "consolidated", ["consolidated"]),
+    ],
+)
+def test_two_copies_of_the_weights_when_the_repo_listing_fails(
+    tmp_path, monkeypatch, load_format, indexed, expected
+):
+    def fail(*args, **kwargs):
+        raise OSError("listing failed")
+
+    monkeypatch.setattr("vllm.transformers_utils.repo_utils.list_repo_files", fail)
+    for name in ("consolidated", "model"):
+        save_file({name: torch.zeros(1)}, tmp_path / f"{name}.safetensors")
+    if indexed:
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {indexed: f"{indexed}.safetensors"}})
+        )
+
+    loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+    source = DefaultModelLoader.Source(model_or_path=str(tmp_path), revision=None)
+
+    assert sorted(n for n, _ in loader._get_weights_iterator(source)) == expected
+
+
 def test_secondary_source_with_explicit_patterns_skips_backbone_index(tmp_path):
     """A source with explicit allow patterns (e.g. a standalone head file in
     the repo root) must not be validated against the backbone's index."""
