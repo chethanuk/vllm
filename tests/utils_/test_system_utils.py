@@ -3,7 +3,9 @@
 
 import contextlib
 import io
+import logging
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -13,6 +15,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from tests.utils import fork_new_process_for_each_test
 from vllm.utils import system_utils
 from vllm.utils.system_utils import (
     _maybe_force_spawn,
@@ -108,6 +111,32 @@ def test_kill_process_tree_skips_child_that_exits_mid_walk(monkeypatch):
         for p in procs:
             p.kill()
             p.wait()
+
+
+@pytest.mark.parametrize(
+    "soft, hard, expected_soft, warns",
+    [
+        pytest.param(256, 1024, 512, False, id="hard-above-target"),
+        pytest.param(256, 384, 384, True, id="hard-below-target"),
+        pytest.param(384, 384, 384, True, id="already-at-low-hard"),
+        pytest.param(768, 768, 768, False, id="already-above-target"),
+    ],
+)
+@fork_new_process_for_each_test
+def test_set_ulimit_raises_soft_limit_within_hard_limit(
+    caplog_vllm, soft, hard, expected_soft, warns
+):
+    """Runs in a fork, because a lowered hard limit cannot be raised again."""
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    system_utils.set_ulimit(target_soft_limit=512)
+
+    assert resource.getrlimit(resource.RLIMIT_NOFILE) == (expected_soft, hard)
+    warnings = [
+        r.getMessage() for r in caplog_vllm.records if r.levelno >= logging.WARNING
+    ]
+    capped = f"The open file limit is {expected_soft}, capped by the hard limit"
+    assert [capped in w for w in warnings] == [True] * warns
 
 
 def test_forked_child_can_use_openmp_after_parent_did():
