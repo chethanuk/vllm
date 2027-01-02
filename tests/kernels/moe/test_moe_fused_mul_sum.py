@@ -8,6 +8,9 @@ Run `pytest tests/kernels/moe/test_moe_fused_mul_sum.py`.
 import pytest
 import torch
 
+from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
+    masked_moe_sum,
+)
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import (
     moe_fused_mul_sum,
 )
@@ -406,3 +409,24 @@ def test_num_valid_tokens_bounds_stale_padding(dtype: torch.dtype):
         topk_ids=topk_ids,
     )
     assert unbounded[num_recv:].isnan().any(), "num_valid_tokens bound is load-bearing"
+
+
+@pytest.mark.parametrize(
+    "ids_shape, output_shape, match",
+    [
+        ((4, 2), (4, 8), "topk_ids"),
+        ((2, 4), (4, 8), "topk_ids"),
+        ((2, 8), (4, 8), "topk_ids"),  # right element count, wrong layout
+        ((4, 4), (4, 7), "output"),
+        ((4, 4), (8, 4), "output"),
+        (None, (2, 8), "output"),
+    ],
+)
+def test_masked_moe_sum_rejects_mismatched_shapes(
+    ids_shape: tuple[int, int] | None, output_shape: tuple[int, int], match: str
+):
+    """Bad shapes raise before the launch, so CPU tensors are enough here."""
+    intermediate = torch.ones(4, 4, 8)
+    topk_ids = None if ids_shape is None else torch.zeros(ids_shape, dtype=torch.int64)
+    with pytest.raises(AssertionError, match=match):
+        masked_moe_sum(intermediate, topk_ids, torch.zeros(output_shape))
